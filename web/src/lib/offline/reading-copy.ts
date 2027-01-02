@@ -392,7 +392,8 @@ async function restoreView(queryClient: QueryClient, query: Query) {
 function forgetMemoInMemory(client: QueryClient, name: string) {
   for (const [key, data] of client.getQueriesData({ queryKey: ["memos"] })) {
     const next = withoutMemo(data, name);
-    if (next !== data) client.setQueryData(key, next);
+    // The other memos in the view are no fresher than before.
+    if (next !== data) client.setQueryData(key, next, { updatedAt: client.getQueryState(key)?.dataUpdatedAt });
   }
 }
 

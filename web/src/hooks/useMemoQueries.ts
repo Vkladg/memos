@@ -6,6 +6,7 @@ import {
   type MutationKey,
   mutationOptions,
   type QueryClient,
+  type QueryKey,
   queryOptions,
   useInfiniteQuery,
   useMutation,
@@ -123,7 +124,11 @@ export function findMemoInCollectionQueries(queryClient: QueryClient, name: stri
  * an entry in a list, comment page or month. `null` when a detail query recorded it as
  * unavailable, `undefined` when no query holds it.
  */
-export function findMemoRecord(queryClient: QueryClient, name: string): Memo | null | undefined {
+export function findMemoRecord(
+  queryClient: QueryClient,
+  name: string,
+  roots: readonly QueryKey[] = MEMO_QUERY_ROOTS,
+): Memo | null | undefined {
   if (queryClient.getQueryData(memoKeys.detail(name)) === null) return null;
   // A memo still in the outbox is in no query: it is read from the outbox itself, at once,
   // with no request. That matters most while the server is unreachable and queries are paused.
@@ -131,7 +136,7 @@ export function findMemoRecord(queryClient: QueryClient, name: string): Memo | n
   if (pending) return pending;
   let found: Memo | undefined;
   let foundAt = -1;
-  for (const root of MEMO_QUERY_ROOTS) {
+  for (const root of roots) {
     for (const query of queryClient.getQueryCache().findAll({ queryKey: root })) {
       if (query.state.dataUpdatedAt < foundAt || (query.state.dataUpdatedAt === foundAt && !isMemo(query.state.data))) continue;
       const memo = findMemoInQueryData(query.state.data, name);
@@ -144,10 +149,16 @@ export function findMemoRecord(queryClient: QueryClient, name: string): Memo | n
   return found;
 }
 
+/** Each query keeps the time it was fetched: changing one memo does not make the other copies in the cache fresh. */
+function patchQueries(queryClient: QueryClient, root: QueryKey, patch: (data: unknown) => unknown) {
+  for (const { queryKey, state } of queryClient.getQueryCache().findAll({ queryKey: root })) {
+    const next = patch(state.data);
+    if (next !== state.data) queryClient.setQueryData(queryKey, next, { updatedAt: state.dataUpdatedAt });
+  }
+}
+
 function patchMemoInCollectionQueries(queryClient: QueryClient, update: MemoPatch) {
-  queryClient.setQueriesData<unknown>({ queryKey: memoKeys.all }, (data: unknown) =>
-    isMemo(data) ? data : mapMemoCollection(data, (memos) => patchMemos(memos, update)),
-  );
+  patchQueries(queryClient, memoKeys.all, (data) => (isMemo(data) ? data : mapMemoCollection(data, (memos) => patchMemos(memos, update))));
 }
 
 /** Updates reactions wherever a memo is cached without replacing its other fields. */
@@ -155,11 +166,11 @@ export function updateMemoReactions(queryClient: QueryClient, name: string, upda
   const current = findMemoRecord(queryClient, name);
   if (!current) return;
   const reactions = update(current.reactions);
-  const patch = (memo: Memo) => (memo.name === name ? { ...memo, reactions } : memo);
   for (const root of MEMO_QUERY_ROOTS) {
-    queryClient.setQueriesData<unknown>({ queryKey: root }, (data: unknown) =>
-      isMemo(data) ? patch(data) : mapMemoCollection(data, (memos) => memos.map(patch)),
-    );
+    patchQueries(queryClient, root, (data) => {
+      if (isMemo(data)) return data.name === name ? { ...data, reactions } : data;
+      return mapMemoCollection(data, (memos) => patchMemos(memos, { name, reactions }));
+    });
   }
 }
 
@@ -597,8 +608,7 @@ function updateMemoOptions(queryClient: QueryClient, name: string | undefined, b
       await queryClient.cancelQueries({ queryKey: memoKeys.all });
 
       // Snapshot previous value for rollback on error
-      const previousMemo =
-        queryClient.getQueryData<Memo>(memoKeys.detail(update.name)) || findMemoInCollectionQueries(queryClient, update.name);
+      const previousMemo = findMemoRecord(queryClient, update.name, [memoKeys.all]) ?? undefined;
       const memoPatch: MemoPatch = { ...update, name: update.name };
       if (updateMask.includes("content")) memoPatch.tags = extractMemoTags(update.content ?? "");
 

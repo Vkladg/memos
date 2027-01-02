@@ -7,7 +7,9 @@ import { attachmentKeys } from "@/hooks/useAttachmentQueries";
 import {
   applyMemoBatch,
   findMemoInCollectionQueries,
+  findMemoRecord,
   memoKeys,
+  updateMemoReactions,
   useCreateMemo,
   useMemo,
   useMemoByName,
@@ -18,7 +20,8 @@ import {
 import { memoShareKeys } from "@/hooks/useMemoShareQueries";
 import { userKeys } from "@/hooks/useUserQueries";
 import { setOutboxUser } from "@/lib/offline/outbox";
-import { ListMemosResponseSchema, type Memo, MemoSchema } from "@/types/proto/api/memo_service_pb";
+import { forgetUnavailableMemo } from "@/lib/offline/reading-copy";
+import { ListMemosResponseSchema, type Memo, MemoSchema, ReactionSchema } from "@/types/proto/api/memo_service_pb";
 
 const api = vi.hoisted(() => ({
   getMemo: vi.fn(),
@@ -110,6 +113,51 @@ describe("useMemoRecord", () => {
     await act(async () => resolve(memo("memos/x", "edited #work/client")));
     await waitFor(() => expect(result.current.update.isSuccess).toBe(true));
     expect(result.current.record?.content).toBe("edited #work/client");
+  });
+
+  // The page of memo x was open before x was changed on another device; the list has been refetched since.
+  const withOlderPage = () => {
+    const { client, wrapper } = setup();
+    client.setQueryData(memoKeys.detail("memos/x"), memo("memos/x", "old"), { updatedAt: 1_000 });
+    client.setQueryData(memoKeys.list({}), create(ListMemosResponseSchema, { memos: [memo("memos/x", "new"), memo("memos/y")] }), {
+      updatedAt: 2_000,
+    });
+    api.updateMemo.mockImplementation(() => new Promise<Memo>(() => {}));
+    return { client, wrapper };
+  };
+
+  it.each(["memos/x", "memos/y"])("keeps showing the newer text while a pin of %s is saved", async (pinned) => {
+    const { client, wrapper } = withOlderPage();
+    const { result } = renderHook(() => ({ record: useMemoRecord("memos/x"), update: useUpdateMemo(pinned) }), { wrapper });
+
+    act(() => result.current.update.mutate({ update: { name: pinned, pinned: true }, updateMask: ["pinned"] }));
+    await waitFor(() => expect(findMemoRecord(client, pinned)?.pinned).toBe(true));
+
+    expect(result.current.record?.content).toBe("new");
+  });
+
+  it.each(["memos/x", "memos/y"])("keeps showing the newer text after a reaction to %s", (name) => {
+    const { client, wrapper } = withOlderPage();
+    const { result } = renderHook(() => useMemoRecord("memos/x"), { wrapper });
+
+    act(() => updateMemoReactions(client, name, () => [create(ReactionSchema, { reactionType: "👍" })]));
+
+    expect(findMemoRecord(client, name)?.reactions).toHaveLength(1);
+    expect(result.current?.content).toBe("new");
+  });
+
+  it("keeps showing the newer text after another memo is deleted", async () => {
+    const { client, wrapper } = setup();
+    client.setQueryData(memoKeys.list({}), create(ListMemosResponseSchema, { memos: [memo("memos/x", "old"), memo("memos/y")] }), {
+      updatedAt: 1_000,
+    });
+    client.setQueryData(memoKeys.detail("memos/x"), memo("memos/x", "new"), { updatedAt: 2_000 });
+    const { result } = renderHook(() => useMemoRecord("memos/x"), { wrapper });
+
+    await act(() => forgetUnavailableMemo(client, "memos/y"));
+
+    expect(findMemoInCollectionQueries(client, "memos/y")).toBeUndefined();
+    expect(result.current?.content).toBe("new");
   });
 
   it("patches an edited comment inside its comment page", async () => {
